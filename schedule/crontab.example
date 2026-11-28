@@ -1,0 +1,3 @@
+# Linux/macOS: run daily at 06:30. Edit the path, then `crontab -e` and paste.
+# The token should live in configuration/.env (chmod 600) or the cron environment - never inline here.
+30 6 * * *  cd /path/to/Data-Intelligence-Agent && /usr/bin/python3 run_agent.py run >> logs/cron.log 2>&1

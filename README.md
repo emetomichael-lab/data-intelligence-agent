@@ -2,7 +2,7 @@
 
 An open-source agent that searches GitHub for tools that give **data professionals** a real capability - statistics and econometrics, SQL and databases, BI and Power BI, data quality, ML and forecasting, open-data research, data storytelling, AI analysts, Claude Code skills and MCP servers - and tells you which ones deserve your attention.
 
-Each run it **discovers** candidates, **judges** them (relevance, functionality, maturity, licence, security), **downloads only the ones that qualify** into a local folder with a dossier explaining what each one does and how you could use it, and writes a **daily report** with winners per category and suggested multi-tool workflows.
+Each run it **discovers** candidates, **judges** them (relevance, functionality, maturity, licence, security), **shortlists the ones that qualify for your approval** and downloads only the ones you approve into a local folder with a dossier explaining what each one does and how you could use it, and writes a **daily report** with winners per category and suggested multi-tool workflows.
 
 * Pure Python 3.11+ standard library: **nothing to install**.
 * Never executes, imports or installs anything it downloads.
@@ -17,7 +17,9 @@ git clone https://github.com/<your-account>/<this-repo>.git
 cd <this-repo>
 python run_agent.py doctor                 # checks Python, folders, network, GitHub quota
 python run_agent.py run --dry-run          # search + evaluate, write nothing, print the report
-python run_agent.py run --max-queries 6    # a small real run (downloads qualifying repos to ./discoveries)
+python run_agent.py run --max-queries 6    # a small real run: qualifying repos are shortlisted for YOUR approval (nothing is downloaded yet)
+python run_agent.py shortlist              # see what qualified
+python run_agent.py approve owner/name     # download only the ones you choose into ./discoveries
 ```
 
 Windows PowerShell and macOS/Linux use the same commands (`python` or `py` / `python3`). Run the offline tests any time: `python -m unittest discover -s tests`.
@@ -31,7 +33,33 @@ Windows PowerShell and macOS/Linux use the same commands (`python` or `py` / `py
 | Behaviour | `configuration/config.json` | Categories, queries, thresholds, caps. Put personal changes in `configuration/config.local.json` (git-ignored, deep-merged). |
 | One-off overrides | `DIA_MAX_QUERIES`, `DIA_MAX_DOWNLOADS` | Handy for smoke tests. |
 
-Useful settings: `discovery.max_queries_per_run` (40 anonymous / `max_queries_authenticated` 90), `evaluation.download_threshold` (75), `evaluation.max_downloads_per_run` (8), `evaluation.min_confidence_to_download` (Medium), and the capability phrases per category (`categories.*.capabilities`). Raising `evaluation.rubric_version` makes every known repository get re-scored.
+Useful settings: `discovery.max_queries_per_run` (40 anonymous / `max_queries_authenticated` 90), `evaluation.download_threshold` (75), `evaluation.download_mode` (`review` default, or `auto`), `evaluation.review_shortlist_max` (20 per run), `evaluation.max_downloads_per_run` (8, `auto` mode only), `discovery.backlog_max_size` (300) and `discovery.backlog_max_age_days` (14), `evaluation.min_confidence_to_download` (Medium), and the capability phrases per category (`categories.*.capabilities`). Raising `evaluation.rubric_version` makes every known repository get re-scored. `DIA_DOWNLOAD_MODE=auto|review` overrides the mode for one run.
+
+## Review before downloading (default for local use)
+
+In `review` mode a run searches, scores and **statically scans** every qualifying repository (the snapshot is staged briefly, then discarded) but **downloads nothing**. At most 20 candidates (direct relevance first, then score) are shortlisted per run; the rest return to the backlog for a later run. You decide:
+
+```
+python run_agent.py shortlist                          # list + write reports/review/shortlist.md (name, link, score, description, practical value, licence, security findings)
+python run_agent.py review                             # go through them one by one: approve / reject / skip / quit
+python run_agent.py approve owner/name [owner/name]    # download only these (re-checked and re-scanned first; --all asks for confirmation)
+python run_agent.py reject owner/name                  # keep the record, never shortlist it again (you can still approve it later)
+```
+
+Unselected repositories stay on the shortlist until you decide; rejected ones stay in the database so they are not rediscovered. Approval never bypasses the safety checks: a repository whose files now fail the security scan is quarantined, not downloaded.
+
+### Managing downloaded repositories
+
+```
+python run_agent.py downloads list                          # what is on disk (size, path)
+python run_agent.py downloads delete owner/name [...]       # delete those local folders (asks first; --yes skips the prompt)
+python run_agent.py downloads delete --all                  # delete every downloaded folder
+python run_agent.py downloads redownload owner/name         # fetch a deleted one again (re-checked and re-scanned)
+```
+
+Deleting removes **only the local folders** under `discoveries/`. The discovery database, evaluation history, audit log, duplicate detection and reports are untouched, the GitHub originals are untouched, and the repository is marked `removed_local` so no later run downloads it again on its own. Nothing is ever deleted automatically. Downloaded files live in `discoveries/`, entirely separate from `database/discoveries.sqlite`.
+
+Set `evaluation.download_mode` to `auto` (in `configuration/config.local.json`) to get the previous behaviour of downloading qualifying repositories automatically. The GitHub Actions workflow pins `auto`, because its runner is temporary and keeps nothing.
 
 ## What you get
 
@@ -42,6 +70,7 @@ discoveries/<category>/<owner>__<repo>/
     _discovery/metadata.json
     UNTRUSTED.txt
 reports/daily|weekly|monthly/   Markdown reports
+reports/review/shortlist.md     repositories waiting for your approval (local working file)
 database/discoveries.sqlite     your discovery history (duplicate detection, audit trail, backlog)
 logs/agent.log                  run log (secrets redacted)
 ```
@@ -81,7 +110,7 @@ powershell -ExecutionPolicy Bypass -File schedule\install_windows_task.ps1 -Stat
 powershell -ExecutionPolicy Bypass -File schedule\install_windows_task.ps1 -Unregister   # remove
 ```
 
-Set `GITHUB_TOKEN` as a user environment variable (or in `configuration/.env`). It catches up after a missed run and never overlaps itself.
+Set `GITHUB_TOKEN` as a user environment variable (or in `configuration/.env`). It catches up after a missed run and never overlaps itself. In the default `review` mode a scheduled run only shortlists: nothing is downloaded until you run `shortlist` / `review` / `approve`. The backlog of not-yet-evaluated candidates is capped (300 rows, 14 days) and the database is compacted after pruning, so `database/discoveries.sqlite` stays small.
 
 ### Option C - cron (Linux/macOS)
 

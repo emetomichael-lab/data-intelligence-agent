@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from . import workflows
 from .util import iso
 
-QUALIFYING = ("downloaded", "would_download", "updated_already_downloaded")
+QUALIFYING = ("downloaded", "would_download", "updated_already_downloaded", "awaiting_approval")
 AGENT_KINDS = {"MCP server", "Claude Code skill/agent", "AI agent"}
 STAGES = [  # typical analytical pipeline order
     ("research", "Acquire data (open data, scraping, document extraction)"),
@@ -37,6 +37,7 @@ def _link(it: dict) -> str:
 def _status(it: dict, threshold: int) -> str:
     d = it["decision"]
     return {"downloaded": "Downloaded", "would_download": "Qualifies (dry run - not downloaded)",
+            "awaiting_approval": "Awaiting your approval (not downloaded)", "rejected_by_user": "Rejected by you",
             "updated_already_downloaded": "Updated (existing copy kept)", "below_threshold": f"Direct but below {threshold}",
             "watchlist_indirect": "Manual-review watchlist (indirect)", "manual_review_licence": "Manual review (licence unclear)",
             "quarantined_security": "Quarantined (security)", "rejected_irrelevant": "Rejected (not relevant)",
@@ -62,6 +63,33 @@ def _item_lines(i: int, it: dict, threshold: int) -> list[str]:
     if it.get("download_path"):
         L += [f"- **Local copy**: `{it['download_path']}`", ""]
     return L
+
+
+def shortlist_md(rows: list[dict], date_str: str) -> str:
+    """Review shortlist: one card per repository waiting for approval. `rows` come from Store.awaiting_approval()."""
+    L = [f"# Review shortlist - {date_str}", "",
+         f"{len(rows)} repositor{'y' if len(rows) == 1 else 'ies'} qualified, were statically scanned and then discarded. **Nothing has been downloaded.**", "",
+         "Approve what you want to keep: `python run_agent.py approve owner/name [owner/name ...]`, reject the rest: `python run_agent.py reject owner/name`, "
+         "or go through them one by one: `python run_agent.py review`. Static checks are not a safety guarantee - read the code before using anything.", ""]
+    if not rows:
+        return "\n".join(L + ["_Nothing is waiting for approval._", ""])
+    for i, r in enumerate(rows, 1):
+        s = r["summary"]
+        L += [f"## {i}. [{r['full_name']}]({r['url']})", "",
+              f"- **Score**: {r['score']}/100 ({r['classification']})  |  **Confidence**: {s.get('confidence', '?')}  |  **Category**: {s.get('category_title', r['category'])}  |  **Type**: {s.get('project_type') or s.get('kind', '?')}",
+              f"- **Description**: {r.get('description') or s.get('description') or '(none)'}",
+              f"- **What it does** [README]: {s.get('what_it_does', '')}",
+              f"- **Practical value** [Heuristic]: {s.get('why_useful', '')} {s.get('practical_application', '')}".rstrip(),
+              f"- **Licence**: {s.get('license', r.get('license'))}  |  **Last push**: {r.get('pushed_at')}"]
+        counts = s.get("security_counts") or {}
+        sec = f"risk level **{s.get('security_risk', '?')}**"
+        if counts:
+            sec += " - " + ", ".join(f"{k}: {v}" for k, v in counts.items() if v)
+        L.append(f"- **Static security findings**: {sec} (static checks only)")
+        for t in (s.get("security_top") or [])[:5]:
+            L.append(f"    - {t}")
+        L += [f"- **Decide**: `python run_agent.py approve {r['full_name']}`  |  `python run_agent.py reject {r['full_name']}`", ""]
+    return "\n".join(L)
 
 
 def _best(items, pred, key=lambda i: i["score"]):
@@ -127,6 +155,8 @@ def daily_report(date_str: str, stats: dict, items: list[dict], best_prior: dict
          f"| Repositories discovered (unique search/trending hits) | {stats['discovered']} |",
          f"| Evaluated (new, updated or re-scored) | {stats['evaluated']} |",
          f"| **Downloaded** (direct relevance + clear licence + no serious finding + score >= {threshold}) | {stats['downloaded']} |",
+         *([f"| **Awaiting your approval** (qualify and were scanned; nothing downloaded until you approve: `python run_agent.py shortlist`) | {stats['awaiting_approval']} |"]
+           if stats.get("awaiting_approval") else []),
          f"| Manual-review watchlist (indirect relevance / unclear licence) | {stats.get('watchlist', 0)} |",
          f"| Quarantined for security findings (not kept) | {stats.get('quarantined', 0)} |",
          f"| Rejected (irrelevant, general developer tool, policy gate, or direct but below {threshold}) | {stats['rejected']} |",

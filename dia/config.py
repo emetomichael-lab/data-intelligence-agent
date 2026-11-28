@@ -48,6 +48,11 @@ def load_config(root: Path) -> dict:
         cfg["discovery"]["max_queries_per_run"] = cfg["discovery"]["max_queries_authenticated"] = int(os.environ["DIA_MAX_QUERIES"])
     if os.environ.get("DIA_MAX_DOWNLOADS"):
         cfg["evaluation"]["max_downloads_per_run"] = int(os.environ["DIA_MAX_DOWNLOADS"])
+    # review = qualifying repositories wait for your approval (default, local use); auto = download them (GitHub Actions workflow sets this)
+    if os.environ.get("DIA_DOWNLOAD_MODE"):
+        cfg["evaluation"]["download_mode"] = os.environ["DIA_DOWNLOAD_MODE"].strip().lower()
+    if cfg["evaluation"].get("download_mode") not in ("review", "auto"):
+        raise ValueError("evaluation.download_mode (or DIA_DOWNLOAD_MODE) must be 'review' or 'auto', got %r" % cfg["evaluation"].get("download_mode"))
     return cfg
 
 

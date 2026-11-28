@@ -9,11 +9,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import os  # noqa: E402
-for _k in ("DIA_MAX_QUERIES", "DIA_MAX_DOWNLOADS", "DIA_ROOT"):   # operational overrides must never leak into the unit tests
+for _k in ("DIA_MAX_QUERIES", "DIA_MAX_DOWNLOADS", "DIA_ROOT", "DIA_DOWNLOAD_MODE"):   # operational overrides must never leak into the unit tests
     os.environ.pop(_k, None)
 from dia.config import load_config  # noqa: E402
 
 CFG = load_config(ROOT)
+CFG["evaluation"]["download_mode"] = "auto"   # the pre-existing tests exercise automatic downloading; review mode has its own tests
 NOW = datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc)
 
 

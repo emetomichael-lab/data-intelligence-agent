@@ -16,7 +16,7 @@ from .agent import Agent
 from .config import get_token, load_config, resolve_root
 from .github import GitHubClient, GitHubError
 from .store import Store
-from .util import setup_logging, utcnow
+from .util import safe_text, setup_logging, utcnow
 
 LOCK_STALE_S = 3 * 3600
 
@@ -213,7 +213,7 @@ def _open_agent(root, cfg, write=True):
 
 def _print_results(res: list[dict]) -> int:
     for r in res:
-        print(("OK    " if r["ok"] else "SKIP  ") + r["name"] + " - " + str(r["message"]))
+        print(("OK    " if r["ok"] else "SKIP  ") + safe_text(r["name"]) + " - " + safe_text(r["message"]))
     return 0 if all(r["ok"] for r in res) else 1
 
 
@@ -226,7 +226,7 @@ def cmd_shortlist(args, root, cfg, log) -> int:
         store.close()
     print(f"{len(rows)} repositor{'y' if len(rows) == 1 else 'ies'} awaiting your approval (nothing downloaded). Details: {p}")
     for r in rows:
-        print(f"  {r['score']:>3}  {r['full_name']}  [{r['category']}]  licence {r['license']}  security risk {r['summary'].get('security_risk', '?')}")
+        print(safe_text(f"  {r['score']:>3}  {r['full_name']}  [{r['category']}]  licence {r['license']}  security risk {r['summary'].get('security_risk', '?')}"))
     if rows:
         print("Approve: python run_agent.py approve owner/name ...   Reject: python run_agent.py reject owner/name ...   One by one: python run_agent.py review")
     return 0
@@ -278,12 +278,18 @@ def cmd_review(args, root, cfg, log) -> int:
         yes, no = [], []
         for i, r in enumerate(rows, 1):
             s = r["summary"]
-            print(f"\n[{i}/{len(rows)}] {r['full_name']}  {r['url']}\n  score {r['score']}/100 ({r['classification']}), confidence {s.get('confidence', '?')}, licence {s.get('license', r['license'])}")
-            print(f"  {r.get('description') or s.get('description') or ''}\n  value: {s.get('why_useful', '')}\n  security: risk {s.get('security_risk', '?')} {s.get('security_counts') or ''}")
+            print(safe_text(f"\n[{i}/{len(rows)}] {r['full_name']}  {r['url']}\n  score {r['score']}/100 ({r['classification']}), confidence {s.get('confidence', '?')}, licence {s.get('license', r['license'])}", one_line=False))
+            print(safe_text(f"  {r.get('description') or s.get('description') or ''}"))
+            print(safe_text(f"  value: {s.get('why_useful', '')}"))
+            print(safe_text(f"  security: risk {s.get('security_risk', '?')} {s.get('security_counts') or ''}"))
             for t in (s.get("security_top") or [])[:3]:
-                print("    - " + t)
+                print("    - " + safe_text(t))
             while True:
-                a = _ask("  (a)pprove / (r)eject / (s)kip / (q)uit: ").strip().lower()[:1]
+                try:
+                    a = _ask("  (a)pprove / (r)eject / (s)kip / (q)uit and apply decisions so far: ").strip().lower()[:1]
+                except EOFError:   # input ended (closed stdin / Ctrl-D): same as quit - nothing is lost, nothing is guessed
+                    print("\nInput ended - treated as quit; the decisions already made are applied.")
+                    a = "q"
                 if a in ("a", "r", "s", "q"):
                     break
             if a == "q":
@@ -294,11 +300,13 @@ def cmd_review(args, root, cfg, log) -> int:
         if yes:
             with Lock(root / "database" / ".run.lock"):
                 res = ag.approve(yes, allowed=("awaiting_approval",))
+        left = len(store.awaiting_approval())
     finally:
         store.close()
     print()
     code = _print_results(rej + res)
-    print(f"Approved {len(yes)}, rejected {len(no)}, left on the shortlist {len(rows) - len(yes) - len(no)}.")
+    downloaded = sum(1 for r in res if r["ok"])
+    print(f"Downloaded {downloaded}, approved but not downloaded {len(res) - downloaded}, rejected {sum(1 for r in rej if r['ok'])}, still on the shortlist {left}.")
     return code
 
 
@@ -316,7 +324,7 @@ def cmd_downloads(args, root, cfg, log) -> int:
                 p = ag.local_copy_path(r)
                 tracked.add(p)
                 size = _dir_size(p) / 1e6 if p else 0
-                print(f"{r['score']:>3}  {r['full_name']}  [{r['category']}]  {r['download_path']}  {size:.1f} MB" + ("" if p and p.exists() else "  (folder missing)"))
+                print(safe_text(f"{r['score']:>3}  {r['full_name']}  [{r['category']}]  {r['download_path']}  {size:.1f} MB") + ("" if p and p.exists() else "  (folder missing)"))
             print(f"{len(rows)} downloaded repositor{'y' if len(rows) == 1 else 'ies'} tracked in the database.")
             base = root / "discoveries"
             extra = [d for c in base.iterdir() if c.is_dir() and not c.name.startswith("_") for d in c.iterdir() if d.is_dir() and d.resolve() not in tracked] if base.is_dir() else []
@@ -393,7 +401,11 @@ def main(argv=None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     root = resolve_root()
-    cfg = load_config(root)
+    try:
+        cfg = load_config(root)
+    except ValueError as e:   # includes invalid download_mode / shortlist limit and malformed JSON: a plain message, no traceback
+        print(f"Configuration error: {e}", file=sys.stderr)
+        return 2
     log = setup_logging(root / "logs", verbose=args.verbose)
     try:
         return {"run": cmd_run, "evaluate": cmd_evaluate, "reevaluate": cmd_reevaluate, "reassess": cmd_reassess, "report": cmd_report, "status": cmd_status, "doctor": cmd_doctor,

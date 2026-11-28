@@ -87,8 +87,9 @@ def validate():
     envd = [s for s in steps if "env" in s]
     check("token reaches the agent only through step env", any("GITHUB_TOKEN" in s["env"] and "secrets." in str(s["env"]["GITHUB_TOKEN"]) for s in envd),
           "DIA_GITHUB_TOKEN with fallback to the built-in token")
-    check("workflow keeps automatic download mode (DIA_DOWNLOAD_MODE=auto), so Actions behaviour is unchanged by review mode",
-          any(str(s.get("env", {}).get("DIA_DOWNLOAD_MODE")) == "auto" and "run_agent.py run" in s.get("run", "") for s in steps))
+    agent_steps = [s for s in steps if re.search(r"run_agent\.py (run|doctor)", s.get("run", ""))]
+    check("every step that runs the agent or doctor pins DIA_DOWNLOAD_MODE=auto, so Actions behaviour is unchanged and doctor reports the real mode",
+          len(agent_steps) == 2 and all(str(s.get("env", {}).get("DIA_DOWNLOAD_MODE")) == "auto" for s in agent_steps))
     commit = next(s for s in steps if "git commit" in s.get("run", ""))
     check("commit step stages only the database and reports", "git add -f database/discoveries.sqlite reports/" in commit["run"] and "git add -A" not in commit["run"] and "git add ." not in commit["run"])
     check("commit step has an allow-list guard and retries push", "grep -Ev" in commit["run"] and "git pull --rebase" in commit["run"])

@@ -24,6 +24,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import analyse, notify, relevance as R, report, security
+from .config import apply_defaults, validate
 from .downloader import discard, promote, stage_repo
 from .github import GitHubError, RateLimited
 from .scoring import evaluate
@@ -37,6 +38,7 @@ USER_HELD = ("rejected_by_user", "removed_local")   # statuses set only by a hum
 
 class Agent:
     def __init__(self, root: Path, cfg: dict, client, store: Store, write_outputs: bool = True, now: datetime | None = None):
+        validate(apply_defaults(cfg))   # older/hand-built configurations get the defaults for newer settings; invalid values fail early
         self.root, self.cfg, self.client, self.store = root, cfg, client, store
         self.write_outputs = write_outputs
         self.now = now or utcnow()
@@ -45,7 +47,7 @@ class Agent:
         self.disc = cfg["discovery"]
         self.rcfg = cfg["relevance"]
         self.rubric = self.ev_cfg["rubric_version"]
-        self.mode = self.ev_cfg.get("download_mode", "auto")   # review: qualifying repos wait for approval | auto: download them
+        self.mode = self.ev_cfg["download_mode"]   # review: qualifying repos wait for approval | auto: download them
         self.stats = {"discovered": 0, "evaluated": 0, "downloaded": 0, "rejected": 0, "watchlist": 0, "quarantined": 0,
                       "duplicates": 0, "awaiting_approval": 0, "queries_run": 0, "queries_failed": 0, "notes": []}
         self.items: list[dict] = []
@@ -347,6 +349,7 @@ class Agent:
                 out.append({"name": name, "ok": False, "decision": "download_failed", "message": f"{type(e).__name__}: {e}"[:200]})
         if own_run:
             self.store.finish_run(run_id, "ok", self.stats)
+        self._refresh_shortlist()
         return out
 
     def reject(self, names: list[str]) -> list[dict]:
@@ -359,15 +362,33 @@ class Agent:
                 continue
             self.store.set_user_status(name, "rejected_by_user", "rejected by the user during review; kept in history, will not be re-shortlisted")
             out.append({"name": name, "ok": True, "message": "rejected (record kept)"})
+        self._refresh_shortlist()
         return out
 
+    def _refresh_shortlist(self) -> None:
+        """Keep reports/review/shortlist.md in step with the database after a decision (only if a shortlist exists or is pending)."""
+        if not self.write_outputs:
+            return
+        try:
+            if (self.root / "reports" / "review" / "shortlist.md").exists() or self.store.awaiting_approval():
+                self.write_shortlist()
+        except OSError as e:
+            log.warning("could not refresh the shortlist file: %s", e)
+
     def local_copy_path(self, row) -> Path | None:
-        """Resolved folder of a downloaded repository, only if it is safely inside <root>/discoveries."""
+        """Resolved folder of a downloaded repository. Only an exact <root>/discoveries/<category>/<owner>__<repo>[@suffix] folder that
+        belongs to THIS repository is accepted: never the discoveries root, a category folder, another repository's folder or anything outside."""
         if not row["download_path"]:
             return None
         base = (self.root / "discoveries").resolve()
         p = (self.root / row["download_path"]).resolve()
-        return p if base in p.parents else None
+        if p.parent.parent != base or p.parent.name.startswith("_"):
+            return None
+        expected = row["full_name"].replace("/", "__").lower()
+        name = p.name.lower()
+        if name != expected and not name.startswith(expected + "@"):   # unique_dir() appends @date[-n] for repeat downloads
+            return None
+        return p
 
     def delete_local(self, names: list[str] | None) -> list[dict]:
         """Delete downloaded folders only (names=None -> every downloaded repository). Database rows, evaluations, the audit log

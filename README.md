@@ -46,6 +46,8 @@ python run_agent.py approve owner/name [owner/name]    # download only these (re
 python run_agent.py reject owner/name                  # keep the record, never shortlist it again (you can still approve it later)
 ```
 
+In `review`, quitting (`q`) or running out of input (Ctrl-D, closed stdin) **applies the decisions you already made**; repositories you skipped or did not reach stay on the shortlist. `shortlist.md` is refreshed after every approve/reject. Text from GitHub (descriptions, README excerpts) is shown with control characters removed. Settings are validated at start-up: an invalid `download_mode` or a `review_shortlist_max` outside 1 to 100 stops with a plain "Configuration error" message, and configuration files that predate these settings get the defaults (`review`, 20, 300).
+
 Unselected repositories stay on the shortlist until you decide; rejected ones stay in the database so they are not rediscovered. Approval never bypasses the safety checks: a repository whose files now fail the security scan is quarantined, not downloaded.
 
 ### Managing downloaded repositories

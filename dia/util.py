@@ -29,6 +29,20 @@ class RedactingFilter(logging.Filter):
         return True
 
 
+# Control characters (ESC, BEL, CR, backspace, C1 controls) and bidirectional overrides: text taken from GitHub (descriptions, READMEs,
+# file names) is untrusted and could otherwise rewrite the terminal or disguise what is shown. Letters, digits, punctuation, accents,
+# emoji and ordinary spaces are untouched.
+_UNSAFE_TEXT = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f‎‏‪-‮⁦-⁩]")
+
+
+def safe_text(value, one_line: bool = True) -> str:
+    """Make untrusted text safe to print or to write into a Markdown report."""
+    s = "" if value is None else str(value)
+    if one_line:
+        s = re.sub(r"[\r\n\t]+", " ", s)
+    return _UNSAFE_TEXT.sub("", s)
+
+
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 

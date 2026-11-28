@@ -5,7 +5,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 from . import workflows
-from .util import iso
+from .util import iso, safe_text
 
 QUALIFYING = ("downloaded", "would_download", "updated_already_downloaded", "awaiting_approval")
 AGENT_KINDS = {"MCP server", "Claude Code skill/agent", "AI agent"}
@@ -73,21 +73,22 @@ def shortlist_md(rows: list[dict], date_str: str) -> str:
          "or go through them one by one: `python run_agent.py review`. Static checks are not a safety guarantee - read the code before using anything.", ""]
     if not rows:
         return "\n".join(L + ["_Nothing is waiting for approval._", ""])
+    t_ = safe_text   # GitHub-supplied text is untrusted: strip terminal control characters and bidi overrides
     for i, r in enumerate(rows, 1):
         s = r["summary"]
         L += [f"## {i}. [{r['full_name']}]({r['url']})", "",
-              f"- **Score**: {r['score']}/100 ({r['classification']})  |  **Confidence**: {s.get('confidence', '?')}  |  **Category**: {s.get('category_title', r['category'])}  |  **Type**: {s.get('project_type') or s.get('kind', '?')}",
-              f"- **Description**: {r.get('description') or s.get('description') or '(none)'}",
-              f"- **What it does** [README]: {s.get('what_it_does', '')}",
-              f"- **Practical value** [Heuristic]: {s.get('why_useful', '')} {s.get('practical_application', '')}".rstrip(),
-              f"- **Licence**: {s.get('license', r.get('license'))}  |  **Last push**: {r.get('pushed_at')}"]
+              f"- **Score**: {r['score']}/100 ({r['classification']})  |  **Confidence**: {s.get('confidence', '?')}  |  **Category**: {t_(s.get('category_title', r['category']))}  |  **Type**: {t_(s.get('project_type') or s.get('kind', '?'))}",
+              f"- **Description**: {t_(r.get('description') or s.get('description') or '(none)')}",
+              f"- **What it does** [README]: {t_(s.get('what_it_does', ''))}",
+              f"- **Practical value** [Heuristic]: {t_(s.get('why_useful', ''))} {t_(s.get('practical_application', ''))}".rstrip(),
+              f"- **Licence**: {t_(s.get('license', r.get('license')))}  |  **Last push**: {t_(r.get('pushed_at'))}"]
         counts = s.get("security_counts") or {}
-        sec = f"risk level **{s.get('security_risk', '?')}**"
+        sec = f"risk level **{t_(s.get('security_risk', '?'))}**"
         if counts:
-            sec += " - " + ", ".join(f"{k}: {v}" for k, v in counts.items() if v)
+            sec += " - " + ", ".join(f"{t_(k)}: {t_(v)}" for k, v in counts.items() if v)
         L.append(f"- **Static security findings**: {sec} (static checks only)")
         for t in (s.get("security_top") or [])[:5]:
-            L.append(f"    - {t}")
+            L.append(f"    - {t_(t)}")
         L += [f"- **Decide**: `python run_agent.py approve {r['full_name']}`  |  `python run_agent.py reject {r['full_name']}`", ""]
     return "\n".join(L)
 

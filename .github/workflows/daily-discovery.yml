@@ -39,6 +39,7 @@ jobs:
       - name: Environment check
         env:
           GITHUB_TOKEN: ${{ secrets.DIA_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+          DIA_DOWNLOAD_MODE: auto   # so `doctor` reports the mode the run below actually uses
         run: python run_agent.py doctor
 
       - name: Discover, evaluate, inspect, download, report

@@ -32,7 +32,9 @@ class RedactingFilter(logging.Filter):
 # Control characters (ESC, BEL, CR, backspace, C1 controls) and bidirectional overrides: text taken from GitHub (descriptions, READMEs,
 # file names) is untrusted and could otherwise rewrite the terminal or disguise what is shown. Letters, digits, punctuation, accents,
 # emoji and ordinary spaces are untouched.
-_UNSAFE_TEXT = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f‎‏‪-‮⁦-⁩]")
+_UNSAFE_CODEPOINTS = (*range(0x00, 0x09), *range(0x0B, 0x20), *range(0x7F, 0xA0),   # C0 and C1 control characters (tab and newline are handled by one_line)
+                      0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A))   # bidirectional marks, embeddings/overrides and isolates
+_UNSAFE_TEXT = re.compile("[" + "".join(map(chr, _UNSAFE_CODEPOINTS)) + "]")
 
 
 def safe_text(value, one_line: bool = True) -> str:

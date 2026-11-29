@@ -229,7 +229,7 @@ class ShortlistRefreshTests(Env):
 class ReviewCliTests(Env):
     def setUp(self):
         super().setUp()
-        evil = dict(GOOD, description=GOOD["description"] + " \x1b[2J\x1b]0;pwned\x07 ‮evil-tail")
+        evil = dict(GOOD, description=GOOD["description"] + " \x1b[2J\x1b]0;pwned\x07 " + chr(0x202E) + "evil-tail")
         self.client = FakeClient([evil if m is GOOD else m for m in ITEMS], zips=dict(ZIPS))
         self.run_agent(client=self.client)
         self.store.close()
@@ -291,7 +291,7 @@ class ReviewCliTests(Env):
         sl_code, sl_out = self.cli("shortlist")
         md = (self.tmp / "reports" / "review" / "shortlist.md").read_text(encoding="utf-8")
         for name, text in (("review", out), ("shortlist", sl_out), ("shortlist.md", md)):
-            for ch in ("\x1b", "\x07", "‮"):
+            for ch in ("\x1b", "\x07", chr(0x202E)):
                 self.assertNotIn(ch, text, f"{name} contains {ch!r}")
         self.assertIn("evil-tail", out)                                       # the readable text is kept
         self.assertIn("evil-tail", md)
@@ -299,7 +299,7 @@ class ReviewCliTests(Env):
 
 class SafeTextTests(unittest.TestCase):
     def test_control_and_bidi_characters_are_removed(self):
-        self.assertEqual(safe_text("a\x1b[31mred\x07\x08\x00b\x7f\x85c‮⁦d‎"), "a[31mredbcd")
+        self.assertEqual(safe_text("a\x1b[31mred\x07\x08\x00b\x7f\x85c" + chr(0x202E) + chr(0x2066) + "d" + chr(0x200E)), "a[31mredbcd")
         self.assertEqual(safe_text("line\roverwrite"), "line overwrite")      # a bare carriage return can no longer overwrite earlier text
 
     def test_normal_text_is_unchanged(self):
@@ -314,6 +314,29 @@ class SafeTextTests(unittest.TestCase):
     def test_none_and_non_strings(self):
         self.assertEqual(safe_text(None), "")
         self.assertEqual(safe_text(89), "89")
+
+    def test_every_bidirectional_control_character_is_removed(self):
+        # the six characters that were once embedded raw in the source, then every other mark, embedding, override and isolate
+        six = [0x200E, 0x200F, 0x202A, 0x202E, 0x2066, 0x2069]
+        every = [0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)]
+        self.assertEqual(len(six), 6)
+        for cp in sorted(set(six + every)):
+            self.assertEqual(safe_text("a" + chr(cp) + "b"), "ab", hex(cp))
+            self.assertEqual(safe_text("a" + chr(cp) + "b", one_line=False), "ab", hex(cp))
+        self.assertEqual(safe_text("".join(chr(cp) for cp in six)), "")
+        # neighbouring ordinary characters are left alone (no accidental over-matching of the ranges)
+        for cp in (0x200D, 0x2010, 0x2029, 0x202F, 0x2065, 0x206A):
+            self.assertEqual(safe_text("a" + chr(cp) + "b"), "a" + chr(cp) + "b", hex(cp))
+
+    def test_source_files_contain_no_hidden_bidirectional_characters(self):
+        hidden = {0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)}
+        offenders = []
+        for folder in ("dia", "tests"):
+            for path in sorted((ROOT / folder).glob("*.py")):
+                text = path.read_text(encoding="utf-8")
+                if any(ord(c) in hidden for c in text):
+                    offenders.append(path.name)
+        self.assertEqual(offenders, [], "write these characters as chr(0x....) or escapes, never raw")
 
 
 if __name__ == "__main__":

@@ -11,6 +11,8 @@ Decision vocabulary (stored with every evaluation):
   deferred / download_failed retried on a later run
   updated_already_downloaded meaningful update to something already held; local copy kept
   would_download             dry run only
+  awaiting_approval          review mode: qualifies and was scanned; nothing downloaded until you approve it
+  rejected_by_user / removed_local   your decisions (rejected from the shortlist / local copy deleted); history kept
 """
 from __future__ import annotations
 
@@ -22,6 +24,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import analyse, notify, relevance as R, report, security
+from .config import apply_defaults, validate
 from .downloader import discard, promote, stage_repo
 from .github import GitHubError, RateLimited
 from .scoring import evaluate
@@ -30,9 +33,12 @@ from .util import utcnow
 
 log = logging.getLogger("dia")
 
+USER_HELD = ("rejected_by_user", "removed_local")   # statuses set only by a human decision; automatic runs never overwrite them
+
 
 class Agent:
     def __init__(self, root: Path, cfg: dict, client, store: Store, write_outputs: bool = True, now: datetime | None = None):
+        validate(apply_defaults(cfg))   # older/hand-built configurations get the defaults for newer settings; invalid values fail early
         self.root, self.cfg, self.client, self.store = root, cfg, client, store
         self.write_outputs = write_outputs
         self.now = now or utcnow()
@@ -41,8 +47,9 @@ class Agent:
         self.disc = cfg["discovery"]
         self.rcfg = cfg["relevance"]
         self.rubric = self.ev_cfg["rubric_version"]
+        self.mode = self.ev_cfg["download_mode"]   # review: qualifying repos wait for approval | auto: download them
         self.stats = {"discovered": 0, "evaluated": 0, "downloaded": 0, "rejected": 0, "watchlist": 0, "quarantined": 0,
-                      "duplicates": 0, "queries_run": 0, "queries_failed": 0, "notes": []}
+                      "duplicates": 0, "awaiting_approval": 0, "queries_run": 0, "queries_failed": 0, "notes": []}
         self.items: list[dict] = []
         self.release_budget = self.disc["release_check_budget"]
         self.staging_root = root / "database" / "staging"
@@ -181,13 +188,16 @@ class Agent:
     # ------------------------------------------------------------- process
     def process(self, found: dict, run_id: int, no_download: bool, max_downloads: int, force: bool = False):
         if not force:   # drain candidates that earlier runs found but had no capacity to evaluate
-            for fn, meta, hint in self.store.backlog_take(self.disc["backlog_drain_per_run"], self.disc["backlog_max_age_days"]):
+            for fn, meta, hint in self.store.backlog_take(self.disc["backlog_drain_per_run"], self.disc["backlog_max_age_days"], self.disc["backlog_max_size"]):
                 found.setdefault(fn, {"meta": meta, "hint": hint, "backlog": True})
         self.stats["discovered"] = len(found)
         ident, other = [], []
         for fn, c in found.items():
             meta = c["meta"]
             row = self.store.get_repo(fn)
+            if row and row["status"] in USER_HELD and not force:   # the user rejected it or deleted its local copy: only the user brings it back
+                self.stats["duplicates"] += 1
+                continue
             rel_tag = None
             if row and row["status"] not in ("deferred", "download_failed") and meta.get("pushed_at") and row["evaluated_pushed_at"] \
                     and meta["pushed_at"] > row["evaluated_pushed_at"]:
@@ -247,8 +257,13 @@ class Agent:
             else:
                 passers.append((ev, rel, meta, summ, readme, sec, release, row, reason, c["hint"]))
 
-        passers.sort(key=lambda p: -p[0].total)
-        done = staged = 0
+        review = self.mode == "review" and not no_download
+        if review:   # shortlist order: direct relevance first, then score
+            passers.sort(key=lambda p: (p[1].level != "direct", -p[0].total))
+        else:
+            passers.sort(key=lambda p: -p[0].total)
+        done = staged = shortlisted = parked = 0
+        review_max = self.ev_cfg["review_shortlist_max"]
         for ev, rel, meta, summ, readme, sec, release, row, reason, hint in passers:
             already = row is not None and row["status"] == "downloaded"
             if already and not self.ev_cfg["redownload_on_update"]:
@@ -257,25 +272,152 @@ class Agent:
             if no_download:
                 self._finish(meta, ev, summ, "would_download", "stage-1 qualifies; download skipped (--no-download/--dry-run)", run_id, release, status="evaluated")
                 continue
-            if done >= max_downloads or staged >= self.disc["max_staging_per_run"]:
+            if review and (shortlisted >= review_max or staged >= review_max * 2):
+                # shortlist is full: return the candidate to the front of the backlog for a later review
+                if self.write_outputs:
+                    self.store.backlog_add([(meta["full_name"].lower(), meta, hint, 1000.0 + ev.total)])
+                parked += 1
+                continue
+            if not review and (done >= max_downloads or staged >= self.disc["max_staging_per_run"]):
                 self._finish(meta, ev, summ, "deferred", "per-run cap reached; will be retried next run", run_id, release, status="deferred")
                 continue
             staged += 1
             stage = None
             try:
                 stage, xs = stage_repo(self.client, meta, self.staging_root, self.cfg["download"])
-                self._decide_after_inspection(meta, ev, rel, summ, readme, sec, release, hint, stage, xs, run_id)
+                self._decide_after_inspection(meta, ev, rel, summ, readme, sec, release, hint, stage, xs, run_id, review=review)
                 if summ["decision"] == "downloaded":
                     done += 1
                     self.stats["downloaded"] += 1
+                elif summ["decision"] == "awaiting_approval":
+                    shortlisted += 1
+                    self.stats["awaiting_approval"] += 1
             except Exception as e:  # noqa: BLE001 - one bad repo must not kill the run
                 log.error("staging/inspection failed for %s: %s", meta["full_name"], e)
                 log.debug("%s", traceback.format_exc())
                 if stage and stage.exists():
                     discard(stage)
                 self._finish(meta, ev, summ, "download_failed", f"{type(e).__name__}: {e}"[:200], run_id, release, status="download_failed")
+        if parked:
+            self.stats["held_for_next_review"] = parked
+            self.stats["notes"].append(f"{parked} further qualifying candidate(s) exceeded the review shortlist limit ({review_max}) and were returned to the backlog for a later review")
+        if self.write_outputs:
+            self.store.backlog_prune(self.disc["backlog_max_age_days"], self.disc["backlog_max_size"])
 
-    def _decide_after_inspection(self, meta, ev, rel, summ, readme, sec, release, hint, stage: Path, xs: dict, run_id: int):
+    # ------------------------------------------------- review / approve / local copies
+    def approve(self, names: list[str], allowed: tuple[str, ...], run_id: int | None = None) -> list[dict]:
+        """Download exactly the named repositories (only those whose recorded status is in `allowed`). Every normal safety
+        rule still applies: fresh metadata, staged extraction, static security scan, quarantine, relevance and score checks.
+        Returns one {name, ok, decision, message} per name."""
+        out = []
+        own_run = run_id is None
+        if own_run:
+            run_id = self.store.start_run()
+        for raw in names:
+            name = raw.strip().strip("/").lower()
+            row = self.store.get_repo(name)
+            if row is None:
+                out.append({"name": name, "ok": False, "decision": None, "message": "not in the discovery database"})
+                continue
+            if row["status"] not in allowed:
+                out.append({"name": name, "ok": False, "decision": row["status"], "message": f"status is '{row['status']}'; this command accepts: {', '.join(allowed)}"})
+                continue
+            stage = None
+            try:
+                meta = self.client.get_repo(name)
+                prior = self.store.latest_summary(name)
+                ev, rel, readme, sec, release = self.stage1(meta, prior.get("hint"))
+                summ = analyse.make_summary(meta, ev, readme, release, self.cats)
+                summ["action"] = "approved"
+                summ["is_claude_resource"] = rel.kind in ("MCP server", "Claude Code skill/agent")
+                self.store.save_meta(meta)
+                if ev.gates or not ev.licence_clear:
+                    why = ", ".join(ev.gates) if ev.gates else "licence unclear or absent"
+                    self._finish(meta, ev, summ, "rejected" if ev.gates else "manual_review_licence", f"approval refused on re-check: {why}", run_id, release)
+                    out.append({"name": name, "ok": False, "decision": summ["decision"], "message": f"not downloaded: {why}"})
+                    continue
+                stage, xs = stage_repo(self.client, meta, self.staging_root, self.cfg["download"])
+                self._decide_after_inspection(meta, ev, rel, summ, readme, sec, release, prior.get("hint"), stage, xs, run_id, review=False)
+                ok = summ["decision"] == "downloaded"
+                out.append({"name": name, "ok": ok, "decision": summ["decision"], "message": summ.get("download_path") if ok else summ["reason"]})
+                if ok:
+                    self.stats["downloaded"] += 1
+            except Exception as e:  # noqa: BLE001 - one failing repository must not stop the others
+                log.error("approve failed for %s: %s", name, e)
+                if stage is not None and stage.exists():
+                    discard(stage)
+                out.append({"name": name, "ok": False, "decision": "download_failed", "message": f"{type(e).__name__}: {e}"[:200]})
+        if own_run:
+            self.store.finish_run(run_id, "ok", self.stats)
+        self._refresh_shortlist()
+        return out
+
+    def reject(self, names: list[str]) -> list[dict]:
+        out = []
+        for raw in names:
+            name = raw.strip().strip("/").lower()
+            row = self.store.get_repo(name)
+            if row is None or row["status"] != "awaiting_approval":
+                out.append({"name": name, "ok": False, "message": "not on the shortlist" if row else "not in the discovery database"})
+                continue
+            self.store.set_user_status(name, "rejected_by_user", "rejected by the user during review; kept in history, will not be re-shortlisted")
+            out.append({"name": name, "ok": True, "message": "rejected (record kept)"})
+        self._refresh_shortlist()
+        return out
+
+    def _refresh_shortlist(self) -> None:
+        """Keep reports/review/shortlist.md in step with the database after a decision (only if a shortlist exists or is pending)."""
+        if not self.write_outputs:
+            return
+        try:
+            if (self.root / "reports" / "review" / "shortlist.md").exists() or self.store.awaiting_approval():
+                self.write_shortlist()
+        except OSError as e:
+            log.warning("could not refresh the shortlist file: %s", e)
+
+    def local_copy_path(self, row) -> Path | None:
+        """Resolved folder of a downloaded repository. Only an exact <root>/discoveries/<category>/<owner>__<repo>[@suffix] folder that
+        belongs to THIS repository is accepted: never the discoveries root, a category folder, another repository's folder or anything outside."""
+        if not row["download_path"]:
+            return None
+        base = (self.root / "discoveries").resolve()
+        p = (self.root / row["download_path"]).resolve()
+        if p.parent.parent != base or p.parent.name.startswith("_"):
+            return None
+        expected = row["full_name"].replace("/", "__").lower()
+        name = p.name.lower()
+        if name != expected and not name.startswith(expected + "@"):   # unique_dir() appends @date[-n] for repeat downloads
+            return None
+        return p
+
+    def delete_local(self, names: list[str] | None) -> list[dict]:
+        """Delete downloaded folders only (names=None -> every downloaded repository). Database rows, evaluations, the audit log
+        and reports are kept; the repository is marked 'removed_local' so it is not silently downloaded again."""
+        out = []
+        rows = [r for r in self.store.downloaded_repos()] if names is None else []
+        if names is not None:
+            for raw in names:
+                name = raw.strip().strip("/").lower()
+                row = self.store.get_repo(name)
+                if row is None or row["status"] != "downloaded":
+                    out.append({"name": name, "ok": False, "message": "not a downloaded repository" if row else "not in the discovery database"})
+                else:
+                    rows.append(dict(row))
+        for row in rows:
+            p = self.local_copy_path(row)
+            if p is None:
+                out.append({"name": row["full_name"], "ok": False, "message": "recorded path is missing or outside discoveries/ - not touched"})
+                continue
+            if p.exists():
+                discard(p)
+                if p.exists():
+                    out.append({"name": row["full_name"], "ok": False, "message": f"could not fully remove {row['download_path']}"})
+                    continue
+            self.store.set_user_status(row["full_name"], "removed_local", "local copy deleted by the user; history and evaluations kept", clear_download_path=True)
+            out.append({"name": row["full_name"], "ok": True, "message": f"deleted {row['download_path']}"})
+        return out
+
+    def _decide_after_inspection(self, meta, ev, rel, summ, readme, sec, release, hint, stage: Path, xs: dict, run_id: int, review: bool = False):
         ev2, rel2, scan, evidence = self.stage2(meta, ev, rel, readme, release, sec, stage / "source", hint)
         summ2 = analyse.make_summary(meta, ev2, readme, release, self.cats)
         summ2.update(action=summ["action"], security_risk=scan["risk"], evidence_notes=evidence["notes"],
@@ -303,6 +445,12 @@ class Agent:
         if rank[ev2.confidence] < rank[self.ev_cfg["min_confidence_to_download"]]:
             discard(stage)
             self._finish(meta, ev2, summ, "watchlist_indirect", f"score {ev2.total} but confidence {ev2.confidence}: too little verified evidence", run_id, release)
+            return
+        if review:   # everything qualifies and has been scanned; the snapshot is discarded and the human decides whether it is kept
+            discard(stage)
+            summ["hint"] = hint
+            self._finish(meta, ev2, summ, "awaiting_approval",
+                         f"qualifies (score {ev2.total}, security risk {scan['risk']}); waiting for your approval - nothing downloaded", run_id, release, status="awaiting_approval")
             return
         cat_dir = self.root / "discoveries" / self.cats[ev2.category].get("folder", ev2.category)
         final = promote(stage, cat_dir, meta)
@@ -424,10 +572,22 @@ class Agent:
             written.append(self.periodic("monthly", self.now - timedelta(days=1)))
         return written
 
+    def write_shortlist(self) -> Path | None:
+        """reports/review/shortlist.md: every repository currently awaiting your approval (git-ignored folder; local working file)."""
+        rows = self.store.awaiting_approval()
+        d = self.root / "reports" / "review"
+        d.mkdir(parents=True, exist_ok=True)
+        p = d / "shortlist.md"
+        p.write_text(report.shortlist_md(rows, self.now.strftime("%Y-%m-%d")), encoding="utf-8")
+        return p
+
     def workflow_pool(self) -> list[dict]:
         """Everything we may recommend combining: tools held in discoveries/ (latest evaluation) plus today's qualifiers."""
         pool = {}
         for r in self.store.latest_summaries(["downloaded", "updated_already_downloaded"]):
+            cur = self.store.get_repo(r["full_name"])
+            if cur is None or cur["status"] != "downloaded":   # local copy deleted: no longer held in discoveries/
+                continue
             pool[r["full_name"]] = dict(r["summary"], decision="downloaded")
         for r in self.store.latest_summaries(["watchlist_indirect"]):
             if r["score"] >= 55 and r["full_name"] not in pool:
@@ -472,6 +632,8 @@ class Agent:
         paths = []
         try:
             paths = self.write_reports()
+            if self.write_outputs and self.mode == "review":
+                paths.append(self.write_shortlist())
         except Exception as e:  # noqa: BLE001
             log.error("Report generation failed: %s", e)
             status = "failed"
@@ -479,6 +641,10 @@ class Agent:
         self._sweep_staging()
         if self.write_outputs:
             self.store.finish_run(run_id, status, self.stats)
+            try:
+                self.store.compact()   # reclaim space freed by backlog pruning so the database file really shrinks
+            except Exception as e:  # noqa: BLE001 - housekeeping must never fail a run
+                log.warning("database compaction skipped: %s", e)
             notify.record_run(self.root, self.cfg, status, self.stats)
         log.info("Run %d finished: %s | discovered=%d evaluated=%d downloaded=%d rejected=%d watchlist=%d quarantined=%d duplicates=%d",
                  run_id, status, *(self.stats[k] for k in ("discovered", "evaluated", "downloaded", "rejected", "watchlist", "quarantined", "duplicates")))

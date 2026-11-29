@@ -87,6 +87,9 @@ def validate():
     envd = [s for s in steps if "env" in s]
     check("token reaches the agent only through step env", any("GITHUB_TOKEN" in s["env"] and "secrets." in str(s["env"]["GITHUB_TOKEN"]) for s in envd),
           "DIA_GITHUB_TOKEN with fallback to the built-in token")
+    agent_steps = [s for s in steps if re.search(r"run_agent\.py (run|doctor)", s.get("run", ""))]
+    check("every step that runs the agent or doctor pins DIA_DOWNLOAD_MODE=auto, so Actions behaviour is unchanged and doctor reports the real mode",
+          len(agent_steps) == 2 and all(str(s.get("env", {}).get("DIA_DOWNLOAD_MODE")) == "auto" for s in agent_steps))
     commit = next(s for s in steps if "git commit" in s.get("run", ""))
     check("commit step stages only the database and reports", "git add -f database/discoveries.sqlite reports/" in commit["run"] and "git add -A" not in commit["run"] and "git add ." not in commit["run"])
     check("commit step has an allow-list guard and retries push", "grep -Ev" in commit["run"] and "git pull --rebase" in commit["run"])
@@ -122,7 +125,8 @@ def run_steps(wf, cwd: Path, env: dict, failed_before=False):
         text = re.sub(r"\$\{\{[^}]*\}\}", "SIMULATED", text)
         if "gh issue" in text:
             out.append((s["name"], "NOT EXECUTED (needs gh + GitHub)")); continue
-        r = subprocess.run([BASH, "-e", "-c", text], cwd=cwd, env=env, capture_output=True, text=True)
+        step_env = {k: str(v) for k, v in (s.get("env") or {}).items() if "${{" not in str(v)}   # literal step env (e.g. DIA_DOWNLOAD_MODE: auto) exactly as Actions would set it
+        r = subprocess.run([BASH, "-e", "-c", text], cwd=cwd, env={**env, **step_env}, capture_output=True, text=True)
         out.append((s["name"], r.returncode if not r.returncode else f"{r.returncode}: " + re.sub(r"\s+", " ", (r.stdout + r.stderr)[-350:])))
         if r.returncode:
             failed = True

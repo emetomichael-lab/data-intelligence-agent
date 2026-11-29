@@ -6,8 +6,9 @@ import tempfile
 import unittest
 import urllib.error
 import zipfile
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 from fixtures import *  # noqa: F401,F403
 from dia import notify, report
@@ -199,10 +200,39 @@ class ReportTests(Base):
         self.assertIn("clean-it", md.split("Manual Review Watchlist")[1])
 
     def test_weekly_and_monthly_from_history(self):
-        self.run_agent([GOOD])
+        # The store stamps evaluations with the clock; freeze that clock at NOW so the fixed report period below always contains them
+        # (this test used to depend on the real date and failed once the wall clock passed 2026-11-28).
+        with mock.patch("dia.store.utcnow", return_value=NOW):
+            self.run_agent([GOOD])
         ag = Agent(self.tmp, CFG, None, self.store, now=NOW)
         self.assertIn("acme/storystats", ag.periodic("weekly", NOW).read_text(encoding="utf-8"))
         self.assertIn("Monthly Intelligence Report", ag.periodic("monthly", NOW).read_text(encoding="utf-8"))
+        self.assertIn("acme/storystats", ag.periodic("monthly", NOW).read_text(encoding="utf-8"))
+        # and the windows really are windows: a later week / month does not contain that evaluation
+        self.assertNotIn("acme/storystats", ag.periodic("weekly", NOW + timedelta(days=8)).read_text(encoding="utf-8"))
+        self.assertNotIn("acme/storystats", ag.periodic("monthly", NOW + timedelta(days=35)).read_text(encoding="utf-8"))
+
+    def test_report_windows_have_exact_boundaries(self):
+        day = lambda y, m, d: datetime(y, m, d, tzinfo=timezone.utc)
+        # weekly = the seven calendar days ending with (and including) the reference day, whatever the time of day
+        for ref in (day(2026, 11, 28), datetime(2026, 11, 28, 0, 0, 1, tzinfo=timezone.utc), datetime(2026, 11, 28, 23, 59, 59, tzinfo=timezone.utc)):
+            self.assertEqual(report.window("weekly", ref), (day(2026, 11, 22), day(2026, 11, 29)), ref)
+        self.assertEqual(report.window("weekly", day(2026, 12, 2)), (day(2026, 11, 26), day(2026, 12, 3)))      # crosses a month boundary
+        self.assertEqual(report.window("weekly", day(2024, 3, 1)), (day(2024, 2, 24), day(2024, 3, 2)))        # leap year
+        # monthly = the first of the month up to and including the reference day
+        self.assertEqual(report.window("monthly", day(2026, 11, 28)), (day(2026, 11, 1), day(2026, 11, 29)))
+        self.assertEqual(report.window("monthly", day(2026, 12, 1)), (day(2026, 12, 1), day(2026, 12, 2)))
+        self.assertEqual(report.window("monthly", day(2026, 2, 28)), (day(2026, 2, 1), day(2026, 3, 1)))
+
+    def test_history_is_selected_by_the_window_at_its_edges(self):
+        stamps = {"acme/before": "2026-11-21T23:59:59Z", "acme/first-second": "2026-11-22T00:00:00Z",
+                  "acme/last-second": "2026-11-28T23:59:59Z", "acme/after": "2026-11-29T00:00:00Z", "acme/october": "2026-10-31T12:00:00Z"}
+        for name, stamp in stamps.items():
+            with mock.patch("dia.store.utcnow", return_value=datetime.fromisoformat(stamp.replace("Z", "+00:00"))):
+                self.store.record_evaluation(name, 1, 80, "Very Good", "statistics", "downloaded", "r", {})
+        names = lambda kind: sorted(e["full_name"] for e in self.store.evaluations_between(*(report.iso(t) for t in report.window(kind, NOW))))
+        self.assertEqual(names("weekly"), ["acme/first-second", "acme/last-second"])
+        self.assertEqual(names("monthly"), ["acme/before", "acme/first-second", "acme/last-second"])   # not the 29th (after the window) nor October
 
 
 class NotifyTests(Base):

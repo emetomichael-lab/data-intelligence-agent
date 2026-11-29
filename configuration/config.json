@@ -35,10 +35,13 @@
     "other_probe_per_run": 12,
     "backlog_drain_per_run": 60,
     "backlog_max_age_days": 14,
+    "backlog_max_size": 300,
     "max_queries_authenticated": 90
   },
   "evaluation": {
     "download_threshold": 75,
+    "download_mode": "review",
+    "review_shortlist_max": 20,
     "max_downloads_per_run": 8,
     "require_license": true,
     "skip_forks": true,

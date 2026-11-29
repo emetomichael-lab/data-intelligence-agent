@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import timedelta
 from pathlib import Path
 
 from .util import days_since, iso, utcnow
@@ -166,16 +167,31 @@ class Store:
                             (fn, json.dumps(meta), hint, iso(utcnow()), prio))
         self.db.commit()
 
-    def backlog_take(self, limit: int, max_age_days: int = 14) -> list[tuple[str, dict, str | None]]:
-        rows = self.db.execute("SELECT * FROM backlog ORDER BY priority DESC LIMIT ?", (limit,)).fetchall()
-        out = []
-        for r in rows:
-            if (days_since(r["added_at"]) or 0) > max_age_days:
-                self.db.execute("DELETE FROM backlog WHERE full_name=?", (r["full_name"],))
-            else:
-                out.append((r["full_name"], json.loads(r["meta_json"]), r["hint"]))
+    def backlog_prune(self, max_age_days: int = 14, max_size: int | None = None) -> int:
+        """Remove EVERY expired backlog row, then keep only the `max_size` highest-priority rows. Returns rows removed.
+        Only the queue of not-yet-evaluated candidates is trimmed: repos, evaluations and the audit log are never touched."""
+        before = self.backlog_size()
+        cutoff = iso(utcnow() - timedelta(days=max_age_days))
+        self.db.execute("DELETE FROM backlog WHERE added_at < ?", (cutoff,))
+        if max_size is not None and max_size >= 0:
+            self.db.execute("DELETE FROM backlog WHERE full_name NOT IN "
+                            "(SELECT full_name FROM backlog ORDER BY priority DESC, added_at DESC LIMIT ?)", (max_size,))
         self.db.commit()
-        return out
+        return before - self.backlog_size()
+
+    def backlog_take(self, limit: int, max_age_days: int = 14, max_size: int | None = None) -> list[tuple[str, dict, str | None]]:
+        self.backlog_prune(max_age_days, max_size)
+        rows = self.db.execute("SELECT * FROM backlog ORDER BY priority DESC LIMIT ?", (limit,)).fetchall()
+        return [(r["full_name"], json.loads(r["meta_json"]), r["hint"]) for r in rows]
+
+    def compact(self, min_free_bytes: int = 1_000_000) -> bool:
+        """SQLite never shrinks its file on DELETE; VACUUM after a large prune so the committed/backed-up database really gets smaller."""
+        free = self.db.execute("PRAGMA freelist_count").fetchone()[0] * self.db.execute("PRAGMA page_size").fetchone()[0]
+        if free < min_free_bytes:
+            return False
+        self.db.commit()
+        self.db.execute("VACUUM")
+        return True
 
     def backlog_remove(self, names: list[str]):
         for n in names:
@@ -214,9 +230,39 @@ class Store:
         rows = self.db.execute("SELECT * FROM repos WHERE status IN ('watchlist_indirect','manual_review_licence') ORDER BY score DESC LIMIT ?", (limit,)).fetchall()
         return [dict(r) for r in rows]
 
+    # ------------------------------------------- review / local-copy management
+    def awaiting_approval(self) -> list[dict]:
+        """Shortlist: qualifying repos waiting for a human decision, with their latest stored evaluation summary."""
+        rows = self.db.execute("SELECT r.*, (SELECT summary_json FROM evaluations e WHERE e.full_name=r.full_name ORDER BY e.id DESC LIMIT 1) AS summary_json "
+                               "FROM repos r WHERE r.status='awaiting_approval' ORDER BY r.score DESC, r.full_name").fetchall()
+        return [dict(r) | {"summary": json.loads(r["summary_json"] or "{}")} for r in rows]
+
+    def downloaded_repos(self) -> list[dict]:
+        return [dict(r) for r in self.db.execute("SELECT * FROM repos WHERE status='downloaded' ORDER BY category, full_name")]
+
+    def latest_summary(self, full_name: str) -> dict:
+        r = self.db.execute("SELECT summary_json FROM evaluations WHERE full_name=? ORDER BY id DESC LIMIT 1", (full_name.lower(),)).fetchone()
+        return json.loads(r[0] or "{}") if r else {}
+
+    def set_user_status(self, full_name: str, status: str, reason: str, run_id: int | None = None, clear_download_path: bool = False) -> bool:
+        """Record a human decision (rejected_by_user / removed_local) without deleting any history: the repo row is kept,
+        the change is appended to classification_log."""
+        old = self.get_repo(full_name)
+        if old is None:
+            return False
+        self.db.execute("INSERT INTO classification_log(full_name,at,run_id,rubric,old_decision,new_decision,old_score,new_score,old_level,new_level,old_confidence,new_confidence,reason) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (old["full_name"], iso(utcnow()), run_id, old["rubric"], old["decision"] or old["status"], status, old["score"], old["score"],
+                         old["relevance"], old["relevance"], old["confidence"], old["confidence"], reason[:300]))
+        self.db.execute("UPDATE repos SET status=?, decision=?" + (", download_path=NULL" if clear_download_path else "") + " WHERE full_name=?",
+                        (status, status, old["full_name"]))
+        self.db.commit()
+        return True
+
     def counts(self) -> dict:
         q = lambda sql: self.db.execute(sql).fetchone()[0]
         return {"repos_known": q("SELECT COUNT(*) FROM repos"),
+                "awaiting_approval": q("SELECT COUNT(*) FROM repos WHERE status='awaiting_approval'"),
                 "downloaded": q("SELECT COUNT(*) FROM repos WHERE status='downloaded'"),
                 "evaluations": q("SELECT COUNT(*) FROM evaluations"),
                 "runs": q("SELECT COUNT(*) FROM runs")}

@@ -1,9 +1,9 @@
 """GitHub Actions workflow validation and local replay (NOT part of the offline unit tests: needs PyYAML and, for `simulate`, network + git + bash).
 
   <python-with-pyyaml> tests/workflow_check.py validate     static validation of .github/workflows/daily-discovery.yml
-  <python-with-pyyaml> tests/workflow_check.py simulate     replays the workflow's run-steps against a LOCAL bare git remote, three times
-                                                            (fresh checkout each time, like an Actions runner): persistence, allow-list
-                                                            commit, duplicate detection across runs, artifact folder, failure handling
+  <python-with-pyyaml> tests/workflow_check.py simulate     replays the workflow's run-steps three times from a fresh checkout of a LOCAL bare
+                                                            git remote (like an Actions runner): the run keeps nothing and pushes nothing
+                                                            (the remote must stay unchanged), plus failure handling
 
 What cannot be tested here (no repository/credentials): the real cron trigger, GitHub-hosted runners, secrets injection,
 actions/upload-artifact, `gh issue create`. See the README checklist."""
@@ -60,7 +60,13 @@ def validate():
     check("when enabled the cron fires every 24 hours", gaps == {timedelta(days=1)}, "next: " + ", ".join(f.strftime("%Y-%m-%d %H:%M UTC") for f in fires))
     check("manual trigger (workflow_dispatch) with dry_run input", "workflow_dispatch" in on and "dry_run" in (on["workflow_dispatch"] or {}).get("inputs", {}))
     perms = wf.get("permissions", {})
-    check("least-privilege permissions", perms == {"contents": "write", "issues": "write"}, str(perms))
+    check("workflow-level permissions are read-only (contents: read, nothing else)", perms == {"contents": "read"}, str(perms))
+    check("the workflow can only be started by hand (workflow_dispatch is the only trigger)", set(on) == {"workflow_dispatch"}, str(sorted(on)))
+    job_perms = {n: j.get("permissions") for n, j in wf["jobs"].items()}
+    check("there is exactly one job and it sets no permissions of its own (it inherits contents: read)", list(wf["jobs"]) == ["discover"] and job_perms == {"discover": None}, str(job_perms))
+    raw_nocomment = "\n".join(l.split("#", 1)[0] for l in raw.splitlines())
+    check("no write permission anywhere in the file: no ': write', no 'write-all', no issues/pull-requests/actions/packages scopes",
+          not re.search(r":\s*write\b|write-all", raw_nocomment) and not re.search(r"^\s*(issues|pull-requests|actions|packages|deployments|statuses|checks|id-token|security-events|discussions|attestations):", raw_nocomment, re.M))
     check("concurrency prevents overlapping runs", wf.get("concurrency", {}).get("group") and wf["concurrency"].get("cancel-in-progress") is False)
     job = wf["jobs"]["discover"]
     check("job timeout set", isinstance(job.get("timeout-minutes"), int), str(job.get("timeout-minutes")))
@@ -90,21 +96,20 @@ def validate():
     agent_steps = [s for s in steps if re.search(r"run_agent\.py (run|doctor)", s.get("run", ""))]
     check("every step that runs the agent or doctor pins DIA_DOWNLOAD_MODE=auto, so Actions behaviour is unchanged and doctor reports the real mode",
           len(agent_steps) == 2 and all(str(s.get("env", {}).get("DIA_DOWNLOAD_MODE")) == "auto" for s in agent_steps))
-    commit = next(s for s in steps if "git commit" in s.get("run", ""))
-    check("commit step stages only the database and reports", "git add -f database/discoveries.sqlite reports/" in commit["run"] and "git add -A" not in commit["run"] and "git add ." not in commit["run"])
-    check("commit step has an allow-list guard and retries push", "grep -Ev" in commit["run"] and "git pull --rebase" in commit["run"])
-    allow = re.search(r"grep -Ev '([^']+)'", commit["run"]).group(1)
-    ok = [f for f in ("database/discoveries.sqlite", "reports/daily/2026-11-28.md", "reports/daily/.gitkeep") if re.match(allow, f)]
-    bad = [f for f in ("discoveries/analytics/x__y/source/a.py", "configuration/.env", "logs/agent.log", "database/staging/z/a.py") if re.match(allow, f)]
-    check("allow-list accepts database/reports and rejects third-party code, secrets, logs", len(ok) == 3 and not bad, f"accepted={ok} wrongly-accepted={bad}")
+    all_steps = [s for j in wf["jobs"].values() for s in j["steps"]]
+    all_text = "\n".join(s.get("run", "") for s in all_steps)
+    check("no step commits, pushes or stages anything: the database and reports can never be published by this workflow",
+          not re.search(r"\bgit\s+(commit|push|add|config|reset|pull|rebase|tag)\b", all_text) and "discoveries.sqlite" not in all_text and "reports/" not in all_text, "no git write commands in any step")
+    chk = [s for s in steps if str(s.get("uses", "")).startswith("actions/checkout")]
+    check("checkout does not persist the token in .git/config", len(chk) == 1 and chk[0].get("with", {}).get("persist-credentials") is False, str(chk[0].get("with") if chk else ""))
+    check("first-party actions are on the current major version (v7)", all(re.search(r"^actions/(checkout|setup-python|upload-artifact)@v7$", u) for u in uses), ", ".join(uses))
     ups = [s for s in steps if str(s.get("uses", "")).startswith("actions/upload-artifact")]
     check("only the logs artifact is uploaded, always runs, bounded retention", len(ups) == 1 and "always()" in str(ups[0].get("if", "")) and "retention-days" in ups[0]["with"] and str(ups[0]["with"]["path"]).strip() == "logs/")
-    check("downloaded third-party snapshots are never uploaded as artifacts", not any("discoveries" in str(s.get("with", {})) for s in ups) and "discoveries/" not in commit["run"])
+    check("the database, reports and downloaded snapshots are never uploaded as artifacts", not any(re.search(r"discoveries|database|reports", str(s.get("with", {}))) for s in ups))
     check("artifact paths exist in the project layout", (ROOT / "logs").is_dir())
-    fail = [s for s in steps if "failure()" in str(s.get("if", ""))]
-    check("failure handling: issue opened on failure", fail and "gh issue create" in fail[0]["run"] and perms.get("issues") == "write")
+    check("nothing in the workflow talks to the GitHub API with write intent (no gh CLI, no issue/PR creation)",
+          not re.search(r"\bgh\s+(issue|pr|api|release|run|workflow)\b|api\.github\.com/repos|GH_TOKEN|\bgithub\.token\b", raw_nocomment))
     check("referenced commands exist", (ROOT / "run_agent.py").is_file() and (ROOT / "tests").is_dir() and "doctor" in flat)
-    check("commit/artifact steps run even when the agent step failed (always())", "always()" in str(commit.get("if", "")))
     return all(ok for _, ok, _ in results)
 
 

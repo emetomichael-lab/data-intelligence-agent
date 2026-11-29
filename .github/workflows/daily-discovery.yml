@@ -12,12 +12,13 @@ on:
         type: boolean
         default: false
 
-# Least privilege: push history/reports back, open a failure issue, nothing else.
+# READ-ONLY. This workflow has no write permission of any kind: it cannot commit, push, tag, open issues or change anything in
+# the repository. It does not commit the discovery database, reports or downloaded code, and its checkout token is not
+# persisted. A failed run is visible in the Actions tab (GitHub also emails failed runs to the repository owner).
 permissions:
-  contents: write
-  issues: write
+  contents: read
 
-# Only one run at a time; a second trigger waits instead of racing the database commit.
+# Only one run at a time.
 concurrency:
   group: dia-daily
   cancel-in-progress: false
@@ -27,9 +28,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false   # nothing in this job pushes; do not leave a token in .git/config
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -42,14 +45,14 @@ jobs:
           DIA_DOWNLOAD_MODE: auto   # so `doctor` reports the mode the run below actually uses
         run: python run_agent.py doctor
 
-      - name: Discover, evaluate, inspect, download, report
+      - name: Discover, evaluate, inspect, report (nothing is kept)
         env:
           # DIA_GITHUB_TOKEN (optional fine-grained PAT, no scopes) gives the best search quota; the built-in token is the fallback.
           # The token is only ever sent to api.github.com and is redacted from logs.
           GITHUB_TOKEN: ${{ secrets.DIA_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
-          DIA_ALERT_WEBHOOK: ${{ secrets.DIA_ALERT_WEBHOOK }}   # optional Slack/Discord/Teams webhook
-          # Unchanged Actions behaviour: qualifying repositories are scanned and recorded here exactly as before. The runner is
-          # ephemeral, so nothing is kept. Local runs default to "review" (you approve before anything is downloaded).
+          DIA_ALERT_WEBHOOK: ${{ secrets.DIA_ALERT_WEBHOOK }}   # optional Slack/Discord/Teams webhook (counts only)
+          # The runner is ephemeral: the database, reports and any downloaded snapshots are discarded when the job ends.
+          # Local runs default to "review" (you approve before anything is downloaded).
           DIA_DOWNLOAD_MODE: auto
         run: |
           if [ "${{ inputs.dry_run }}" = "true" ]; then
@@ -58,40 +61,13 @@ jobs:
             python run_agent.py run
           fi
 
-      # Persistent history + reports go back into the repository. Third-party code NEVER does.
-      - name: Commit history and reports
-        if: ${{ always() && inputs.dry_run != true }}
-        run: |
-          git config user.name  "dia-bot"
-          git config user.email "dia-bot@users.noreply.github.com"
-          git add -f database/discoveries.sqlite reports/   # -f: both are git-ignored in the template, but THIS repository keeps its own history
-          # hard stop if anything outside the allow-list is staged (e.g. downloaded third-party code)
-          if git diff --cached --name-only | grep -Ev '^(database/discoveries\.sqlite|reports/.*\.md|reports/.*/\.gitkeep)$'; then
-            echo "::error::Unexpected files staged - refusing to commit"; git reset; exit 1
-          fi
-          if git diff --cached --quiet; then echo "nothing to commit"; else
-            git commit -m "chore: daily discovery $(date -u +%F) [skip ci]"
-            for i in 1 2 3; do git pull --rebase --autostash && git push && break || sleep 5; done
-          fi
-
-      # Downloaded third-party snapshots (discoveries/) are deliberately NOT uploaded or committed: they stay on the
-      # ephemeral runner and are discarded when it ends. Use the Windows scheduler or a local run to keep them.
+      # Only the run log and status are uploaded. The discovery database, reports (which quote third-party README text)
+      # and downloaded snapshots (third-party code) are deliberately NOT committed and NOT uploaded.
       - name: Upload logs and run status
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: logs-${{ github.run_id }}
           path: logs/
           retention-days: 14
           if-no-files-found: ignore
-
-      # Failure notification: GitHub emails failed workflows to repo admins; this also opens an issue (one per day).
-      - name: Open an issue on failure
-        if: ${{ failure() }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          title="Daily discovery run failed $(date -u +%F)"
-          if [ -z "$(gh issue list --state open --search "$title in:title" --json number --jq '.[0].number')" ]; then
-            gh issue create --title "$title" --body "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}. See the README section 'Recovery and maintenance'. Logs are attached to the run as an artifact."
-          fi

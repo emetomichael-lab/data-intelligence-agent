@@ -2,6 +2,8 @@
 
 > Evidence that the released logic behaved as described when it was accepted. Your results will differ as GitHub changes. Re-create it with `python tests/acceptance.py`.
 
+> **Update (2026-11-29): the workflow results below are historical.** Section 10 and the workflow lines in section 11 describe an earlier GitHub Actions workflow (daily schedule enabled in the file, `contents: write` and `issues: write`, a step that committed the database and reports, and an issue-on-failure step). That workflow was replaced. The current one is manual-only and read-only (`contents: read`), commits nothing, uploads only a `logs/` artifact and has no issue step; its checks live in `tests/workflow_check.py` (27 checks). The other sections are unchanged.
+
 Generated 2026-11-28 18:51 UTC against live GitHub data. GitHub token: NOT set (anonymous limits).
 
 ## 1. Offline unit tests
@@ -163,7 +165,7 @@ Latest daily report: `reports\daily\2026-11-28-184504.md` (36925 characters).
 - PASS: section 'Integration Recommendations'
 - PASS: section 'Manual Review Watchlist'
 
-## 10. Workflow validation
+## 10. Workflow validation (historical: the earlier workflow; see the update note at the top)
 
 ```
 [PASS] YAML parses
@@ -341,7 +343,7 @@ Local replay of the workflow's run-steps against a local bare git remote (fresh 
 - Workflow: 22/22 static checks and a three-run local replay against a bare git remote (persistence across fresh checkouts, duplicates detected on run 2, only the database and reports committed, no third-party code in the remote, artifact folder produced, failure run still commits history).
 
 **Why not "unattended"**
-1. The GitHub Actions workflow has never run on GitHub (no repository/credentials here). Cron trigger, secrets, `upload-artifact`, `gh issue create` and the failure issue are untested. Checklist in README.
+1. (Historical, 28 Nov: the workflow has since been run manually on GitHub and then replaced by a read-only, manual-only version; see the update note at the top.) The GitHub Actions workflow had never run on GitHub (no repository/credentials here). Cron trigger, secrets, `upload-artifact`, `gh issue create` and the failure issue are untested. Checklist in README.
 2. No GitHub token: anonymous quota (core API 0/60 during validation) forced search fallbacks and skipped release checks; scores were lower and runs slower than they will be with a token.
 3. No multi-day record yet: day-over-day behaviour (backlog draining, query rotation, stale/alert states) has been seen only in compressed form.
 4. Precision is good but not perfect: borderline cases still exist (e.g. a polished single-purpose analysis with a manifest passed; generic skill-builder tools are rejected as general developer tooling). Human review of each day's report remains necessary.
